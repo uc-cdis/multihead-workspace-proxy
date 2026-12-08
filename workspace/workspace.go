@@ -105,14 +105,44 @@ type HTTPServer struct {
 	logger    *slog.Logger
 	K8s       *kubernetes.Client
 	namespace string
+	// disableExtensions rewrites JupyterLab page loads so the configured
+	// plugins are disabled. It is nil when no extensions are configured.
+	disableExtensions func(*http.Response) error
 }
 
-func NewHTTPClientProxy(logger *slog.Logger, k8s *kubernetes.Client, namespace string) *HTTPServer {
-	return &HTTPServer{
+// NewHTTPClientProxy returns the handler that proxies workspace traffic.
+// disabledExtensions lists JupyterLab plugin ids (for example
+// "@jupyterlab/docmanager-extension:download") to disable in every JupyterLab
+// page served to a browser; empty leaves JupyterLab untouched.
+func NewHTTPClientProxy(logger *slog.Logger, k8s *kubernetes.Client, namespace string, disabledExtensions []string) *HTTPServer {
+	server := &HTTPServer{
 		logger:    logger,
 		K8s:       k8s,
 		namespace: namespace,
 	}
+	if len(disabledExtensions) > 0 {
+		server.disableExtensions = proxy.DisableExtensions(disabledExtensions)
+	}
+	return server
+}
+
+// isPageLoad reports whether r is a browser loading a JupyterLab page: a GET
+// for /lab or /doc (or below) that accepts HTML. API calls, scripts and user
+// files under other paths never match, so they are never buffered or rewritten.
+func isPageLoad(r *http.Request) bool {
+	if r.Method != http.MethodGet || !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		return false
+	}
+	path := r.URL.Path
+	if strings.HasPrefix(path, upstreamPrefix+"/") {
+		path = strings.TrimPrefix(path, upstreamPrefix)
+	}
+	for _, app := range []string{"/lab", "/doc"} {
+		if path == app || strings.HasPrefix(path, app+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (server *HTTPServer) ProxyHandler(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +202,17 @@ func (server *HTTPServer) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 		requestTarget.RawPath = ensureUpstreamPrefix(r.URL.RawPath)
 	}
 	requestTarget.RawQuery = r.URL.RawQuery
-	status := proxy.Proxy(w, r, &requestTarget)
+
+	var hook func(*http.Response) error
+	if server.disableExtensions != nil && isPageLoad(r) {
+		hook = server.disableExtensions
+		// The rewrite needs a plain body. Without an explicit Accept-Encoding
+		// Go's transport asks for gzip itself and decodes the response, so the
+		// hook never sees brotli or another encoding it cannot read. Only page
+		// loads pay for this; scripts and API calls keep their compression.
+		r.Header.Del("Accept-Encoding")
+	}
+	status := proxy.ProxyWithResponseHook(w, r, &requestTarget, hook)
 	if status == http.StatusBadGateway {
 		// The workspace may have restarted or moved since it was discovered.
 		upstreamCache.Delete(remoteUser)

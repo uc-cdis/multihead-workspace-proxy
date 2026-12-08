@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -108,22 +109,69 @@ type HTTPServer struct {
 	// disableExtensions rewrites JupyterLab page loads so the configured
 	// plugins are disabled. It is nil when no extensions are configured.
 	disableExtensions func(*http.Response) error
+	// blockedPaths are cleaned absolute path prefixes answered with 403.
+	blockedPaths []string
 }
 
 // NewHTTPClientProxy returns the handler that proxies workspace traffic.
 // disabledExtensions lists JupyterLab plugin ids (for example
 // "@jupyterlab/docmanager-extension:download") to disable in every JupyterLab
 // page served to a browser; empty leaves JupyterLab untouched.
-func NewHTTPClientProxy(logger *slog.Logger, k8s *kubernetes.Client, namespace string, disabledExtensions []string) *HTTPServer {
+// blockedPathPrefixes lists path prefixes (for example "/nbconvert") that are
+// answered with 403 instead of being forwarded; empty blocks nothing.
+func NewHTTPClientProxy(logger *slog.Logger, k8s *kubernetes.Client, namespace string, disabledExtensions, blockedPathPrefixes []string) *HTTPServer {
 	server := &HTTPServer{
 		logger:    logger,
 		K8s:       k8s,
 		namespace: namespace,
 	}
+	server.blockedPaths = cleanPrefixes(blockedPathPrefixes)
 	if len(disabledExtensions) > 0 {
 		server.disableExtensions = proxy.DisableExtensions(disabledExtensions)
 	}
 	return server
+}
+
+// cleanPrefixes normalizes configured path prefixes to cleaned absolute paths
+// ("nbconvert/" becomes "/nbconvert"). An entry that would match every request
+// ("", "/") is dropped rather than blocking the whole workspace.
+func cleanPrefixes(prefixes []string) []string {
+	var out []string
+	for _, p := range prefixes {
+		if p = path.Clean("/" + strings.TrimSpace(p)); p != "/" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// isBlocked reports whether the request path falls under a blocked prefix.
+//
+// The path is matched after resolving dot segments and doubled slashes, with
+// and without the nginx prefix (/lw-workspace/proxy) in front, so re-spelling a
+// path cannot slip past the check. Over-blocking an odd spelling is acceptable;
+// under-blocking is not. Matching is by whole path segment: "/nbconvert" covers
+// "/nbconvert/html/x" but not "/nbconvertish".
+func (server *HTTPServer) isBlocked(r *http.Request) bool {
+	if len(server.blockedPaths) == 0 {
+		return false
+	}
+	raw := r.URL.Path
+	candidates := []string{path.Clean("/" + raw)}
+	if rest, ok := strings.CutPrefix(raw, upstreamPrefix+"/"); ok {
+		candidates = append(candidates, path.Clean("/"+rest))
+	}
+	if rest, ok := strings.CutPrefix(candidates[0], upstreamPrefix+"/"); ok {
+		candidates = append(candidates, "/"+rest)
+	}
+	for _, candidate := range candidates {
+		for _, prefix := range server.blockedPaths {
+			if candidate == prefix || strings.HasPrefix(candidate, prefix+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isPageLoad reports whether r is a browser loading a JupyterLab page: a GET
@@ -161,6 +209,20 @@ func (server *HTTPServer) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	remoteUser := id.Username
 	userHash := identity.Hash(id)
+
+	// Refuse blocked paths before touching the workspace: the decision does not
+	// depend on whether it is running, and needs no Kubernetes lookup.
+	if server.isBlocked(r) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		server.logger.WarnContext(r.Context(), "access32",
+			slog.String("user_hash", userHash),
+			slog.String("method", r.Method),
+			slog.String("path", r.URL.Path),
+			slog.Int("status", http.StatusForbidden),
+			slog.String("reason", "blocked path prefix"),
+		)
+		return
+	}
 
 	// Resolve the upstream by querying the user's K8s Service object (cached 30s).
 	upstreamStr, err := LookupUpstream(ctx, server.K8s, server.namespace, remoteUser)

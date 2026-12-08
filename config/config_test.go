@@ -156,3 +156,36 @@ func TestLoadDisabledExtensions(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadBlockedPathPrefixes verifies BLOCKED_PATH_PREFIXES is read as a
+// comma-separated list, ignoring blanks and surrounding spaces, and that nothing
+// is blocked when it is unset.
+//
+// Why: this list decides which URLs the proxy refuses. The Helm chart joins it
+// with commas, so padding or a trailing comma must not produce an empty
+// entry, and an unset variable must keep the feature off.
+func TestLoadBlockedPathPrefixes(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		expected []string
+	}{
+		{name: "unset", value: "", expected: nil},
+		{name: "one", value: "/nbconvert", expected: []string{"/nbconvert"}},
+		{name: "two", value: "/nbconvert,/other", expected: []string{"/nbconvert", "/other"}},
+		{name: "spaces and blanks", value: " /nbconvert , ,/other, ", expected: []string{"/nbconvert", "/other"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("BLOCKED_PATH_PREFIXES", test.value)
+			got := Load().BlockedPathPrefixes
+			if len(got) == 0 && len(test.expected) == 0 {
+				return
+			}
+			if !slices.Equal(got, test.expected) {
+				t.Errorf("BlockedPathPrefixes = %q, want %q", got, test.expected)
+			}
+		})
+	}
+}

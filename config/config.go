@@ -25,6 +25,10 @@ type Config struct {
 	// DisabledExtensions are JupyterLab plugin ids injected into the page config
 	// served to browsers. Empty (the default) leaves JupyterLab untouched.
 	DisabledExtensions []string
+	// BlockedPathPrefixes are request path prefixes (e.g. "/nbconvert") the
+	// proxy answers with 403 instead of forwarding to the workspace. Empty (the
+	// default) blocks nothing.
+	BlockedPathPrefixes []string
 }
 
 // AuthzConfig configures the arborist authentication/authorization check
@@ -59,7 +63,8 @@ func Load() Config {
 			GatewayURL:       envOrDefault("JEG_GATEWAY_URL", ""),
 			KernelSpecPolicy: envOrDefault("JEG_KERNEL_SPEC_POLICY", ""),
 		},
-		DisabledExtensions: splitList(os.Getenv("DISABLED_EXTENSIONS")),
+		DisabledExtensions:  splitList(os.Getenv("DISABLED_EXTENSIONS")),
+		BlockedPathPrefixes: splitList(os.Getenv("BLOCKED_PATH_PREFIXES")),
 	}
 }
 

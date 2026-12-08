@@ -33,6 +33,7 @@ func service(cfg config.Config, logger *slog.Logger, k8s *kubernetes.Client, jeg
 		slog.String("listen", cfg.ListenAddr),
 		slog.Bool("k8s_discovery", k8s != nil),
 		slog.Int("disabled_extensions", len(cfg.DisabledExtensions)),
+		slog.Int("blocked_path_prefixes", len(cfg.BlockedPathPrefixes)),
 	)
 
 	r := chi.NewRouter()
@@ -113,7 +114,7 @@ func main() {
 		os.Exit(1)
 	}
 	jeg := jeg.New(logger, k8s, cfg.WorkspaceNamespace, cfg.JEG.GatewayURL, cfg.JEG.KernelSpecPolicy)
-	proxy := workspace.NewHTTPClientProxy(logger, k8s, cfg.WorkspaceNamespace, cfg.DisabledExtensions)
+	proxy := workspace.NewHTTPClientProxy(logger, k8s, cfg.WorkspaceNamespace, cfg.DisabledExtensions, cfg.BlockedPathPrefixes)
 	identity.Configure(identity.NewAuthorizer(cfg.Authz.ArboristURL, cfg.Authz.Resource, cfg.Authz.Method, cfg.Authz.Service))
 
 	server := &http.Server{

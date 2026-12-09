@@ -20,6 +20,14 @@ const UpstreamPrefix = "/lw-workspace/proxy"
 // streaming responses, and protocol upgrades (including WebSockets) without
 // buffering or manually hijacking either connection.
 func Proxy(w http.ResponseWriter, r *http.Request, target *url.URL) int {
+	return ProxyWithResponseHook(w, r, target, nil)
+}
+
+// ProxyWithResponseHook is Proxy with an optional hook that may modify the
+// upstream response (headers and body) before it is sent to the client. A
+// non-nil error from the hook is answered with 502, so hooks that are
+// best-effort must log and return nil instead.
+func ProxyWithResponseHook(w http.ResponseWriter, r *http.Request, target *url.URL, hook func(*http.Response) error) int {
 	if target == nil || target.Scheme == "" || target.Host == "" {
 		http.Error(w, "proxy error", http.StatusInternalServerError)
 		return http.StatusInternalServerError
@@ -46,6 +54,9 @@ func Proxy(w http.ResponseWriter, r *http.Request, target *url.URL) int {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			status = resp.StatusCode
+			if hook != nil {
+				return hook(resp)
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {

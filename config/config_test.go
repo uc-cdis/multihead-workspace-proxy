@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // TestLoadValidatesWorkspaceNamespace verifies that WORKSPACE_NAMESPACE is used
 // when it is a valid label and falls back to "jupyter-pods" when it
@@ -116,5 +119,73 @@ func TestLoadJEGFromEnv(t *testing.T) {
 	got := Load().JEG
 	if got.GatewayURL != "http://jeg:8888" || got.KernelSpecPolicy != "allow-all" {
 		t.Errorf("JEG = %#v, want gateway http://jeg:8888 and policy allow-all", got)
+	}
+}
+
+// TestLoadDisabledExtensions verifies DISABLED_EXTENSIONS is read as a
+// comma-separated list of plugin ids, ignoring blanks and surrounding spaces,
+// and that nothing is disabled when it is unset.
+//
+// Why: this list becomes a security-relevant policy (hiding the Download
+// actions in JupyterLab). The Helm chart joins the list with commas, so a
+// stray space or trailing comma must not produce an empty or padded plugin id,
+// and an unset variable must keep the feature off.
+func TestLoadDisabledExtensions(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		expected []string
+	}{
+		{name: "unset", value: "", expected: nil},
+		{name: "one", value: "@jupyterlab/docmanager-extension:download", expected: []string{"@jupyterlab/docmanager-extension:download"}},
+		{name: "two", value: "a:one,b:two", expected: []string{"a:one", "b:two"}},
+		{name: "spaces and blanks", value: " a:one , ,b:two, ", expected: []string{"a:one", "b:two"}},
+		{name: "only separators", value: " , ,", expected: nil},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("DISABLED_EXTENSIONS", test.value)
+			got := Load().DisabledExtensions
+			if len(got) == 0 && len(test.expected) == 0 {
+				return
+			}
+			if !slices.Equal(got, test.expected) {
+				t.Errorf("DisabledExtensions = %q, want %q", got, test.expected)
+			}
+		})
+	}
+}
+
+// TestLoadBlockedPathPrefixes verifies BLOCKED_PATH_PREFIXES is read as a
+// comma-separated list, ignoring blanks and surrounding spaces, and that nothing
+// is blocked when it is unset.
+//
+// Why: this list decides which URLs the proxy refuses. The Helm chart joins it
+// with commas, so padding or a trailing comma must not produce an empty
+// entry, and an unset variable must keep the feature off.
+func TestLoadBlockedPathPrefixes(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		expected []string
+	}{
+		{name: "unset", value: "", expected: nil},
+		{name: "one", value: "/nbconvert", expected: []string{"/nbconvert"}},
+		{name: "two", value: "/nbconvert,/other", expected: []string{"/nbconvert", "/other"}},
+		{name: "spaces and blanks", value: " /nbconvert , ,/other, ", expected: []string{"/nbconvert", "/other"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("BLOCKED_PATH_PREFIXES", test.value)
+			got := Load().BlockedPathPrefixes
+			if len(got) == 0 && len(test.expected) == 0 {
+				return
+			}
+			if !slices.Equal(got, test.expected) {
+				t.Errorf("BlockedPathPrefixes = %q, want %q", got, test.expected)
+			}
+		})
 	}
 }

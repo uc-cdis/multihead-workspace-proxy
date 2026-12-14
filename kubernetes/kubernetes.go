@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,8 +27,10 @@ import (
 //
 // Note: Hatchery also writes a routing target into the getambassador.io/config
 // annotation (e.g. {nodeIP}:{nodePort} for external/GPU nodes, an ALB for
-// ECS). That annotation is not used; such workspaces only work if the
-// Service's cluster DNS name and first port also reach them.
+// ECS). That target is not used; such workspaces only work if the Service's
+// cluster DNS name and first port also reach them. Only the annotation's
+// "rewrite:" value is read, as the workspace's path prefix (see
+// K8sService.PathRewrite).
 
 const (
 	tokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -50,11 +53,23 @@ type K8sService struct {
 	Name      string
 	Port      int32
 	Namespace string
+
+	// PathRewrite is the path prefix the workspace container expects on every
+	// request, taken from the "rewrite:" line of the Ambassador mapping Hatchery
+	// writes on the Service (Hatchery's per-container "path-rewrite" setting).
+	// It has no trailing slash, so "" means the container serves at the root
+	// (RStudio, "path-rewrite": "/"), while JupyterLab, which runs with
+	// base_url=/lw-workspace/proxy/, gives "/lw-workspace/proxy".
+	// HasPathRewrite is false when the annotation or its rewrite line is
+	// missing or unusable; callers then keep their default.
+	PathRewrite    string
+	HasPathRewrite bool
 }
 
 type k8sServiceItem struct {
 	Metadata struct {
-		Name string `json:"name"`
+		Name        string            `json:"name"`
+		Annotations map[string]string `json:"annotations"`
 	} `json:"metadata"`
 
 	Spec struct {
@@ -70,11 +85,54 @@ func serviceFromK8sItem(item k8sServiceItem, namespace string) K8sService {
 		port = item.Spec.Ports[0].Port
 	}
 
+	rewrite, hasRewrite := pathRewriteFromAmbassadorConfig(item.Metadata.Annotations[ambassadorConfigAnnotation])
+
 	return K8sService{
-		Name:      item.Metadata.Name,
-		Port:      port,
-		Namespace: namespace,
+		Name:           item.Metadata.Name,
+		Port:           port,
+		Namespace:      namespace,
+		PathRewrite:    rewrite,
+		HasPathRewrite: hasRewrite,
 	}
+}
+
+// ambassadorConfigAnnotation is where Hatchery records how a workspace is
+// routed. Ambassador itself is gone, but the annotation is still written and
+// its "rewrite:" value is the one per-workspace statement of which path prefix
+// the container serves under.
+const ambassadorConfigAnnotation = "getambassador.io/config"
+
+var rewriteLineRE = regexp.MustCompile(`(?m)^rewrite:[ \t]*(\S*)[ \t]*$`)
+
+// pathRewriteFromAmbassadorConfig extracts and normalizes the "rewrite:" value
+// from the Ambassador mapping text Hatchery writes. The result has no trailing
+// slash ("/" becomes ""). ok is false, and the caller must use its default,
+// when the line is absent or the value is not a plain absolute path: the value
+// ends up in the upstream request path, so anything with a scheme, query,
+// fragment or dot segments is refused rather than cleaned up.
+func pathRewriteFromAmbassadorConfig(config string) (rewrite string, ok bool) {
+	m := rewriteLineRE.FindStringSubmatch(config)
+	if m == nil {
+		return "", false
+	}
+	value := strings.Trim(m[1], `"'`)
+	if !strings.HasPrefix(value, "/") {
+		return "", false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '/', r == '-', r == '_', r == '.', r == '~':
+		default:
+			return "", false
+		}
+	}
+	trimmed := strings.TrimRight(value, "/")
+	for _, segment := range strings.Split(trimmed, "/")[1:] {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", false
+		}
+	}
+	return trimmed, true
 }
 
 type apiStatusError struct {

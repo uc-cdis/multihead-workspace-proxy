@@ -37,9 +37,12 @@ func userToServiceName(username string) string {
 	return fmt.Sprintf("h-%s-s", escapism(username))
 }
 
-// upstreamEntry is a cached upstream URL with an expiry time.
+// upstreamEntry is a cached workspace upstream with an expiry time. prefix is
+// the path prefix the workspace container serves under: "" for a container that
+// serves at the root, otherwise an absolute path without a trailing slash.
 type upstreamEntry struct {
 	upstream string
+	prefix   string
 	expires  time.Time
 }
 
@@ -52,54 +55,79 @@ var upstreamCache sync.Map // map[string]*upstreamEntry
 // workspace, using the cache when valid and querying K8s when not. It returns
 // an error (and caches nothing) when the user's workspace service is not found.
 func LookupUpstream(ctx context.Context, k8s *kubernetes.Client, namespace, username string) (string, error) {
+	upstream, _, err := lookupWorkspace(ctx, k8s, namespace, username)
+	return upstream, err
+}
+
+// lookupWorkspace is LookupUpstream that also returns the path prefix the
+// workspace container serves under.
+func lookupWorkspace(ctx context.Context, k8s *kubernetes.Client, namespace, username string) (upstream, prefix string, err error) {
 	if v, ok := upstreamCache.Load(username); ok {
 		entry := v.(*upstreamEntry)
 		if time.Now().Before(entry.expires) {
-			return entry.upstream, nil
+			return entry.upstream, entry.prefix, nil
 		}
 		upstreamCache.Delete(username)
 	}
 
 	svcName := userToServiceName(username)
 
-	upstream, err := resolveUpstream(ctx, k8s, namespace, svcName)
+	upstream, prefix, err = resolveUpstream(ctx, k8s, namespace, svcName)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	upstreamCache.Store(username, &upstreamEntry{
 		upstream: upstream,
+		prefix:   prefix,
 		expires:  time.Now().Add(upstreamCacheTTL),
 	})
-	return upstream, nil
+	return upstream, prefix, nil
 }
 
 // resolveUpstream fetches the user's K8s Service object and returns its
-// cluster-local upstream URL.
-func resolveUpstream(ctx context.Context, k8s *kubernetes.Client, namespace, serviceName string) (string, error) {
+// cluster-local upstream URL and the path prefix its container serves under.
+func resolveUpstream(ctx context.Context, k8s *kubernetes.Client, namespace, serviceName string) (upstream, prefix string, err error) {
 	if k8s == nil {
 		// Not in-cluster (local dev without service account) — plain DNS + port 80.
-		return fmt.Sprintf("http://%s.%s.svc.cluster.local:80", serviceName, namespace), nil
+		return fmt.Sprintf("http://%s.%s.svc.cluster.local:80", serviceName, namespace), upstreamPrefix, nil
 	}
 
 	service, err := k8s.GetWorkspaceService(ctx, serviceName)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
-	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", service.Name, service.Namespace, service.Port), nil
+	// Hatchery's "path-rewrite" for the workspace container wins when present
+	// (JupyterLab: /lw-workspace/proxy/, RStudio: /). Without it, assume
+	// JupyterLab, which is what every workspace was before this was read.
+	prefix = upstreamPrefix
+	if service.HasPathRewrite {
+		prefix = service.PathRewrite
+	}
+
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", service.Name, service.Namespace, service.Port), prefix, nil
 }
 
 const upstreamPrefix = proxy.UpstreamPrefix
 
-func ensureUpstreamPrefix(path string) string {
-	if path == "" {
-		return upstreamPrefix
-	}
-	if strings.HasPrefix(path, upstreamPrefix+"/") || path == upstreamPrefix {
+// ensureUpstreamPrefix returns path as the workspace container expects it:
+// under prefix, added when missing. An empty prefix is a container that serves
+// at the root, so path goes through unchanged.
+func ensureUpstreamPrefix(path, prefix string) string {
+	if prefix == "" {
+		if path == "" {
+			return "/"
+		}
 		return path
 	}
-	return upstreamPrefix + path
+	if path == "" {
+		return prefix
+	}
+	if strings.HasPrefix(path, prefix+"/") || path == prefix {
+		return path
+	}
+	return prefix + path
 }
 
 type HTTPServer struct {
@@ -225,7 +253,7 @@ func (server *HTTPServer) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve the upstream by querying the user's K8s Service object (cached 30s).
-	upstreamStr, err := LookupUpstream(ctx, server.K8s, server.namespace, remoteUser)
+	upstreamStr, prefix, err := lookupWorkspace(ctx, server.K8s, server.namespace, remoteUser)
 	if err != nil {
 		http.Error(w, "Bad Gateway: workspace not running", http.StatusBadGateway)
 
@@ -259,9 +287,9 @@ func (server *HTTPServer) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 	// container-local traffic: files, terminals, static assets, etc.
 
 	requestTarget := *target
-	requestTarget.Path = ensureUpstreamPrefix(r.URL.Path)
+	requestTarget.Path = ensureUpstreamPrefix(r.URL.Path, prefix)
 	if r.URL.RawPath != "" {
-		requestTarget.RawPath = ensureUpstreamPrefix(r.URL.RawPath)
+		requestTarget.RawPath = ensureUpstreamPrefix(r.URL.RawPath, prefix)
 	}
 	requestTarget.RawQuery = r.URL.RawQuery
 

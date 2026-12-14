@@ -137,7 +137,7 @@ func newHandlerWithBlocked(t *testing.T, u *upstream, disabled, blocked []string
 	t.Cleanup(arborist.Close)
 	identity.Configure(identity.NewAuthorizer(arborist.URL, "/workspace", "access", "jupyterhub"))
 
-	upstreamCache.Store(testUser, &upstreamEntry{upstream: u.srv.URL, expires: time.Now().Add(time.Hour)})
+	upstreamCache.Store(testUser, &upstreamEntry{upstream: u.srv.URL, prefix: upstreamPrefix, expires: time.Now().Add(time.Hour)})
 	t.Cleanup(func() { upstreamCache.Delete(testUser) })
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

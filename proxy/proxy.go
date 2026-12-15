@@ -33,6 +33,7 @@ func ProxyWithResponseHook(w http.ResponseWriter, r *http.Request, target *url.U
 		return http.StatusInternalServerError
 	}
 
+	host := upstreamHost(target)
 	status := http.StatusOK
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -43,13 +44,13 @@ func ProxyWithResponseHook(w http.ResponseWriter, r *http.Request, target *url.U
 			pr.Out.URL.Path = target.Path
 			pr.Out.URL.RawPath = target.RawPath
 			pr.Out.URL.RawQuery = target.RawQuery
-			pr.Out.Host = target.Host
+			pr.Out.Host = host
 			pr.SetXForwarded()
 
 			// Browsers send the public host as the WebSocket Origin. Jupyter
 			// validates it against the upstream host.
 			if strings.EqualFold(pr.In.Header.Get("Upgrade"), "websocket") && pr.Out.Header.Get("Origin") != "" {
-				pr.Out.Header.Set("Origin", target.Scheme+"://"+target.Host)
+				pr.Out.Header.Set("Origin", target.Scheme+"://"+host)
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
@@ -66,6 +67,16 @@ func ProxyWithResponseHook(w http.ResponseWriter, r *http.Request, target *url.U
 	}
 	rp.ServeHTTP(w, r)
 	return status
+}
+
+// upstreamHost returns target's host for the Host and Origin headers, without
+// a default port. ALBs drop a default port from Host, so Host and Origin must
+// both omit it or Jupyter's websocket origin check fails with 403.
+func upstreamHost(target *url.URL) string {
+	if (target.Scheme == "http" && target.Port() == "80") || (target.Scheme == "https" && target.Port() == "443") {
+		return target.Hostname()
+	}
+	return target.Host
 }
 
 // ProxyToContainer forwards a request to the Jupyter server in a user's

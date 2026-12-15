@@ -32,6 +32,8 @@ func service(cfg config.Config, logger *slog.Logger, k8s *kubernetes.Client, jeg
 	logger.Info("workspace-proxy starting",
 		slog.String("listen", cfg.ListenAddr),
 		slog.Bool("k8s_discovery", k8s != nil),
+		slog.Int("disabled_extensions", len(cfg.DisabledExtensions)),
+		slog.Int("blocked_path_prefixes", len(cfg.BlockedPathPrefixes)),
 	)
 
 	r := chi.NewRouter()
@@ -73,11 +75,6 @@ func service(cfg config.Config, logger *slog.Logger, k8s *kubernetes.Client, jeg
 		})
 	})
 
-	r.Get("/slow", func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(10 * time.Second)
-		_, _ = w.Write(fmt.Appendf(nil, "all done.\n"))
-	})
-
 	r.Group(func(authenticated chi.Router) {
 		authenticated.Use(identity.Require)
 
@@ -104,8 +101,6 @@ func main() {
 		ReplaceAttr: logFormat.ReplaceAttr,
 	})).With(
 		slog.String("app", "multihead-workspace-proxy"),
-		slog.String("version", "v0.0.2"),
-		slog.String("env", "qa"),
 	)
 	slog.SetDefault(logger)
 
@@ -119,7 +114,7 @@ func main() {
 		os.Exit(1)
 	}
 	jeg := jeg.New(logger, k8s, cfg.WorkspaceNamespace, cfg.JEG.GatewayURL, cfg.JEG.KernelSpecPolicy)
-	proxy := workspace.NewHTTPClientProxy(logger, k8s, cfg.WorkspaceNamespace)
+	proxy := workspace.NewHTTPClientProxy(logger, k8s, cfg.WorkspaceNamespace, cfg.DisabledExtensions, cfg.BlockedPathPrefixes)
 	identity.Configure(identity.NewAuthorizer(cfg.Authz.ArboristURL, cfg.Authz.Resource, cfg.Authz.Method, cfg.Authz.Service))
 
 	server := &http.Server{
